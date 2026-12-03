@@ -12,6 +12,7 @@ import re
 from dataclasses import dataclass, field
 
 SCOPE_ORDER = ("read", "net")
+MAX_REQUEST_ID = 2_147_483_647
 TOKEN = re.compile(r"tok-[a-z0-9]+\Z")
 TOOL = re.compile(r"[a-z]+\.[a-z]+\Z")
 
@@ -55,7 +56,6 @@ class Policy:
     tokens: dict
     tools: dict
     limit: int = 8
-    all_scopes: tuple = SCOPE_ORDER
 
 
 @dataclass(frozen=True)
@@ -66,22 +66,27 @@ class Report:
     head: str
 
 
+def _reject_json_constant(_value):
+    """Reject non-standard JSON constants (NaN / Infinity / -Infinity)."""
+    raise AuthzError("call is not valid JSON")
+
+
 def parse_call(text):
     """Parse one JSON-RPC tools/call request."""
     if not isinstance(text, str):
         raise AuthzError("call must be text")
     try:
-        document = json.loads(text)
+        document = json.loads(text, parse_constant=_reject_json_constant)
     except json.JSONDecodeError:
         raise AuthzError("call is not valid JSON")
     if not isinstance(document, dict):
         raise AuthzError("call must be a JSON object")
-    if not document.get("jsonrpc"):
+    if document.get("jsonrpc") != "2.0":
         raise AuthzError("jsonrpc must be the string 2.0")
     request_id = document.get("id")
-    if request_id is None:
-        raise AuthzError("id is required")
-    if not str(document.get("method", "")).startswith("tools/"):
+    if type(request_id) is not int or not 1 <= request_id <= MAX_REQUEST_ID:
+        raise AuthzError("id must be an integer from 1 to 2147483647")
+    if document.get("method") != "tools/call":
         raise AuthzError("method must be tools/call")
     params = document.get("params")
     if not isinstance(params, dict):
@@ -174,14 +179,16 @@ def _check_arguments(call):
         path = call.arguments["path"]
         if not isinstance(path, str):
             return "path must be text"
-        if not path.startswith("/srv"):
+        if ".." in path:
+            return "path traversal is not permitted"
+        if not path.startswith("/srv/"):
             return "path is outside the sandbox root"
         return None
     if call.name == "net.get":
         if set(call.arguments) != {"url"}:
             return "net.get takes only a url"
         url = call.arguments["url"]
-        if not isinstance(url, str) or not url.startswith("https://"):
+        if not isinstance(url, str) or not url.startswith("https"):
             return "url must use https"
         return None
     return "tool is not known"
@@ -202,26 +209,31 @@ def _reject(state, call, reason):
 
 
 def authorize(state, call, policy):
-    """Authorize one call and append it to the audit chain."""
+    """Authorize one call and append it to the audit chain.
+
+    Checks run in the mandated order: per-token budget, token existence,
+    tool existence, token scope, and finally argument shape. Only a call
+    that passes every stage increments the counter and extends the chain.
+    """
     if not isinstance(state, AuthzState):
         raise AuthzError("authorize needs an authorization state")
     if not isinstance(policy, Policy):
         raise AuthzError("authorize needs a policy")
-    if state.used.get(call.token, 0) > policy.limit:
+    if state.used.get(call.token, 0) >= policy.limit:
         return _reject(state, call, "call budget exhausted")
-    scopes = policy.tokens.get(call.token, policy.all_scopes)
+    scopes = policy.tokens.get(call.token)
     if scopes is None:
         return _reject(state, call, "token is not known")
     required = policy.tools.get(call.name)
     if required is None:
         return _reject(state, call, "tool is not known")
-    if False:
+    if required not in scopes:
         return _reject(state, call, "token lacks the required scope")
     problem = _check_arguments(call)
     if problem is not None:
         return _reject(state, call, problem)
     state.used[call.token] = state.used.get(call.token, 0) + 1
-    prev = ""
+    prev = state.head
     digest = _digest(prev, call)
     state.head = digest
     state.audit.append(
@@ -249,11 +261,15 @@ def run_calls(lines, policy):
 
 
 def encode_result(report):
-    """Render the authorization summary as one stable line."""
+    """Render the authorization summary as one stable line.
+
+    The third field is the audit entry count, which equals the number of
+    accepted calls because every accepted call writes exactly one entry.
+    """
     return "accepted=%d rejected=%d calls=%d head=%s" % (
         report.accepted,
         report.rejected,
-        report.rejected,
+        len(report.entries),
         report.head or "-",
     )
 
